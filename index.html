@@ -340,7 +340,7 @@ const ANCHORS = [[0,'abandon'],[1,'ability'],[3,'about'],[11,'accident'],[1023,'
 const ERRORS = {
   'ERR-LIB-1':'Crypto library failed to load (secp256k1 / bip32).',
   'ERR-LIB-2':'Hash library failed to load (sha3 / sha256 / ripemd160).',
-  'ERR-LIB-3':'Encoding library failed to load (base58check).',
+  'ERR-LIB-SHAPE':'Crypto library loaded but its exports are the wrong shape.',
   'ERR-WORDLIST':'Inlined wordlist is not 2048 entries — file was truncated or edited.',
   'ERR-WORDLIST-BAD':'Wordlist index anchor mismatch — entry order is corrupted.',
   'ERR-WEBLOGIN':'Browser lacks WebCrypto on this origin. Serve over HTTPS (GitHub Pages is fine).',
@@ -385,13 +385,38 @@ const ETH_Q = [], BTC_Q = [], ETH_MAXQ = 6000, BTC_MAXQ = 220;
 const $ = id => document.getElementById(id);
 const hex = u8 => [...u8].map(b => b.toString(16).padStart(2,'0')).join('');
 const cat = (...a) => { const n = a.reduce((s,x)=>s+x.length,0), o = new Uint8Array(n); let i=0; for (const x of a){ o.set(x,i); i+=x.length; } return o; };
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const host = u => { try { return new URL(u).host; } catch { return u; } };
 
 const buf = new Uint32Array(1);
 function ri(n){ const lim = Math.floor(4294967296/n)*n; let x; do{ crypto.getRandomValues(buf); x = buf[0]; } while (x >= lim); return x % n; }
 
-/* ─────────── bech32 / bech32m (local, no lib dependency) ─────────── */
+/* ─────────── base58 / base58check (local) ─────────── */
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function base58encode(bytes){
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
+  const out = [];
+  for (let i = zeros; i < bytes.length; i++){
+    let carry = bytes[i];
+    for (let j = 0; j < out.length; j++){
+      carry += out[j] * 256;
+      out[j] = carry % 58;
+      carry = Math.floor(carry / 58);
+    }
+    while (carry > 0){ out.push(carry % 58); carry = Math.floor(carry / 58); }
+  }
+  let s = '1'.repeat(zeros);
+  for (let i = out.length - 1; i >= 0; i--) s += B58[out[i]];
+  return s;
+}
+
+function base58check(payload){
+  const chk = S.libs.sha256(S.libs.sha256(payload)).slice(0, 4);
+  return base58encode(cat(payload, chk));
+}
+
+/* ─────────── bech32 / bech32m (local) ─────────── */
 const BECH_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 const BECH_GEN = [0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
 
@@ -430,6 +455,11 @@ function bechEncode(hrp, words, m){
   return hrp + '1' + words.concat(chk).map(w => BECH_CHARSET[w]).join('');
 }
 
+function taggedHash(tag, msg){
+  const th = S.libs.sha256(new TextEncoder().encode(tag));
+  return S.libs.sha256(cat(th, th, msg));
+}
+
 function log(msg, code, cls){
   const box = $('log'), d = document.createElement('div');
   d.className = cls || 'i';
@@ -455,7 +485,6 @@ async function ftch(url, opt={}, ms=9000){
   finally { clearTimeout(id); }
 }
 
-/* round-robin endpoint pick with exponential cooldown */
 let rr = 0;
 function pickEp(list){
   const now = Date.now();
@@ -476,13 +505,16 @@ async function loadLibs(){
   const out = {};
   const tries = [
     ['1', async () => { out.bip32 = (await import('https://esm.sh/@scure/bip32@1.4.0')).HDKey; out.secp = (await import('https://esm.sh/@noble/curves@1.4.0/secp256k1')).secp256k1; }],
-    ['2', async () => { out.keccak = (await import('https://esm.sh/@noble/hashes@1.4.0/sha3')).keccak_256; out.sha256 = (await import('https://esm.sh/@noble/hashes@1.4.0/sha256')).sha256; out.r160 = (await import('https://esm.sh/@noble/hashes@1.4.0/ripemd160')).ripemd160; }],
-    ['3', async () => { out.b58c = (await import('https://esm.sh/@scure/base@1.1.7')).base58check; }]
+    ['2', async () => { out.keccak = (await import('https://esm.sh/@noble/hashes@1.4.0/sha3')).keccak_256; out.sha256 = (await import('https://esm.sh/@noble/hashes@1.4.0/sha256')).sha256; out.r160 = (await import('https://esm.sh/@noble/hashes@1.4.0/ripemd160')).ripemd160; }]
   ];
   for (const [k, fn] of tries){
     try { await fn(); } catch(e){ err('ERR-LIB-' + k, e.message.slice(0,60)); throw e; }
   }
-  if (typeof out.b58c !== 'function'){ err('ERR-LIB-3', 'base58check export missing'); throw new Error('base58check missing'); }
+  const okShape =
+    typeof out.bip32 === 'function' && typeof out.bip32.fromMasterSeed === 'function' &&
+    out.secp && typeof out.secp.getPublicKey === 'function' && out.secp.ProjectivePoint &&
+    typeof out.sha256 === 'function' && typeof out.keccak === 'function' && typeof out.r160 === 'function';
+  if (!okShape){ err('ERR-LIB-SHAPE', 'export contract changed'); throw new Error('lib shape'); }
   return out;
 }
 
@@ -533,7 +565,6 @@ function nextPhrase(){
   return drawPhrase();
 }
 
-/* mixed-radix odometer over unknown slots; deterministic, never repeats */
 function makeSweep(tpl){
   const slots = [];
   tpl.forEach((w,i) => { if (!w) slots.push(i); });
@@ -579,13 +610,23 @@ const BTC_ROUTE = {
   taproot: i => `m/86'/0'/0'/0/${i}`
 };
 
+/* BIP-86: output key = P + int(hashTapTweak(x(P)))·G, x-only, bech32m */
+function taprootAddr(pubCompressed){
+  const xonly = pubCompressed.slice(1);
+  const P = S.libs.secp.ProjectivePoint.fromHex(xonly);
+  const t = BigInt('0x' + hex(taggedHash('TapTweak', xonly)));
+  const Q = P.add(S.libs.secp.ProjectivePoint.BASE.multiply(t));
+  const out = Q.toRawBytes(true).slice(1);
+  return bechEncode('bc', [1, ...convertBits(out, 8, 5, true)], true);
+}
+
 function addrBTC(seed, type, idx){
   const k = S.libs.bip32.fromMasterSeed(seed).derive(BTC_ROUTE[type](idx));
   if (!k || !k.publicKey) throw new Error('empty key');
+  if (type === 'taproot') return taprootAddr(k.publicKey);
   const h160 = S.libs.r160(S.libs.sha256(k.publicKey));
-  if (type === 'legacy') return S.libs.b58c(S.libs.sha256, cat(Uint8Array.of(0), h160));
-  if (type === 'segwit') return bechEncode('bc', [0, ...convertBits(h160, 8, 5, true)], false);
-  return bechEncode('bc', [1, ...convertBits(k.publicKey.slice(1), 8, 5, true)], true);
+  if (type === 'legacy') return base58check(cat(Uint8Array.of(0), h160));
+  return bechEncode('bc', [0, ...convertBits(h160, 8, 5, true)], false);
 }
 
 /* ─────────── EVM: batched JSON-RPC ─────────── */
@@ -597,7 +638,7 @@ const EVM = [
   { id:'base', label:'BASE', rpc:['https://mainnet.base.org'] }
 ];
 const evmOn = () => S.ethOn && EVM.some(c => S.chain[c.id]);
-const BATCH = 50, CONC = 4;
+const BATCH = 50;
 
 async function rpcRound(urls, body, items, label){
   for (let attempt=0; attempt<Math.min(4, urls.length); attempt++){
@@ -614,8 +655,7 @@ async function rpcRound(urls, body, items, label){
       const byId = new Map(j.map(x => [x.id, x]));
       for (let i=0;i<items.length;i++){
         const res = byId.get(i+1);
-        if (!res) continue;
-        if (res.error) continue;
+        if (!res || res.error) continue;
         let wei; try { wei = BigInt(res.result); } catch(e){ continue; }
         if (wei > 0n) hit(label, items[i].addr, items[i].phrase, wei, items[i].path, 'wei');
       }
@@ -629,8 +669,7 @@ async function rpcRound(urls, body, items, label){
 
 async function ethDispatch(items){
   const body = JSON.stringify(items.map((it,i)=>({ jsonrpc:'2.0', id:i+1, method:'eth_getBalance', params:[it.addr,'latest'] })));
-  const jobs = EVM.filter(c => S.chain[c.id]).map(c => rpcRound(c.rpc, body, items, c.label));
-  await Promise.all(jobs);
+  await Promise.all(EVM.filter(c => S.chain[c.id]).map(c => rpcRound(c.rpc, body, items, c.label)));
 }
 
 /* ─────────── BTC: esplora REST ─────────── */
@@ -659,8 +698,7 @@ async function btcCheck(item){
 let btcNext = 0;
 
 async function produce(){
-  if (!S.running) return;
-  if (ETH_Q.length > ETH_MAXQ) return;
+  if (!S.running || ETH_Q.length > ETH_MAXQ) return;
   const rate = Math.max(evmOn() ? S.ethRate : 0, S.btcOn ? S.btcRate : 0);
   if (!rate) return;
   const n = Math.max(1, Math.round(rate / 10));
@@ -839,15 +877,18 @@ async function selfTest(){
 
     const V = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
     const seed = await toSeed(V);
-    const a44 = addrBTC(seed, 'legacy', 0), a84 = addrBTC(seed, 'segwit', 0), ae = addrETH(seed, 0);
+    const ae = addrETH(seed, 0);
+    const a44 = addrBTC(seed, 'legacy', 0);
+    const a84 = addrBTC(seed, 'segwit', 0);
+    let a86 = null, tapErr = null;
+    try { a86 = addrBTC(seed, 'taproot', 0); } catch(e){ tapErr = e.message.slice(0,40); }
+
     let bad = 0;
     if (ae.toLowerCase() !== '0x9858effd232b4033e47d90003d41ec34ecaeda94'){ bad++; err('ERR-SELFTEST-ETH', ae); }
     if (a44 !== '1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA'){ bad++; err('ERR-SELFTEST-BTC44', a44); }
     if (a84 !== 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'){ bad++; err('ERR-SELFTEST-BTC84', a84); }
-    try {
-      const a86 = addrBTC(seed, 'taproot', 0);
-      if (a86 !== 'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr'){ bad++; err('ERR-SELFTEST-BTC86', a86); }
-    } catch(e){ bad++; err('ERR-SELFTEST-BTC86', e.message.slice(0,40)); }
+    if (tapErr){ bad++; err('ERR-SELFTEST-BTC86', tapErr); }
+    else if (a86 !== 'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr'){ bad++; err('ERR-SELFTEST-BTC86', a86); }
 
     let ok = 0;
     for (let i=0;i<2000;i++) if (checksumOK(drawPhrase())) ok++;
@@ -856,7 +897,7 @@ async function selfTest(){
 
     log('wordlist sha256 ' + hex(S.libs.sha256(new TextEncoder().encode(BIP39.join('\n')))), 'WORDLIST', 'i');
 
-    if (!bad){ log('vectors OK — derivation verified against BIP-39/44/84/86/60', 'SELFTEST', 'g'); S.ready = true; }
+    if (!bad){ log('vectors OK — BIP-39/44/84/86/60 verified', 'SELFTEST', 'g'); S.ready = true; }
     else { S.ready = false; log(`${bad} check(s) failed`, 'SELFTEST', 'e'); }
   } catch(e){
     S.ready = false;
@@ -907,9 +948,9 @@ function randomMode(){
 }
 
 /* ─────────── wiring ─────────── */
-function bindPair(range, num, key, fn){
+function bindPair(range, num, key){
   const apply = v => { v = Math.max(+range.min, Math.min(+range.max, Math.round(v) || 1));
-    range.value = v; num.value = v; S[key] = v; if (fn) fn(); };
+    range.value = v; num.value = v; S[key] = v; };
   range.oninput = e => apply(+e.target.value);
   num.onchange = e => apply(+e.target.value);
 }
