@@ -1,5 +1,3 @@
-
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -342,7 +340,7 @@ const ANCHORS = [[0,'abandon'],[1,'ability'],[3,'about'],[11,'accident'],[1023,'
 const ERRORS = {
   'ERR-LIB-1':'Crypto library failed to load (secp256k1 / bip32).',
   'ERR-LIB-2':'Hash library failed to load (sha3 / sha256 / ripemd160).',
-  'ERR-LIB-3':'Encoding library failed to load (base58 / bech32).',
+  'ERR-LIB-3':'Encoding library failed to load (base58check).',
   'ERR-WORDLIST':'Inlined wordlist is not 2048 entries — file was truncated or edited.',
   'ERR-WORDLIST-BAD':'Wordlist index anchor mismatch — entry order is corrupted.',
   'ERR-WEBLOGIN':'Browser lacks WebCrypto on this origin. Serve over HTTPS (GitHub Pages is fine).',
@@ -365,6 +363,7 @@ const ERRORS = {
   'ERR-SELFTEST-ETH':'Self-test FAILED — ETH vector mismatch, derivation is wrong.',
   'ERR-SELFTEST-BTC44':'Self-test FAILED — P2PKH vector mismatch.',
   'ERR-SELFTEST-BTC84':'Self-test FAILED — P2WPKH vector mismatch.',
+  'ERR-SELFTEST-BTC86':'Self-test FAILED — P2TR vector mismatch.',
   'ERR-TPL':'Template rejected.',
   'ERR-PARSE':'Unparseable input value in the control panel.'
 };
@@ -376,7 +375,7 @@ const S = {
   ethOn:true, btcOn:true, ethRate:120, btcRate:8, ethDepth:2, btcDepth:1,
   cksum:true, subOn:true, btcPaths:['legacy','segwit'], chain:{eth:true,poly:false,bsc:false,arb:false,base:false},
   mode:'random', sweep:null,
-  a:{eth:0,btc:0}, hits:[], errs:0, t0:0, timer:null, prodT:null, dispT:null, btcT:null,
+  a:{eth:0,btc:0}, hits:[], errs:0, t0:0, timer:null, prodT:null, dispT:null,
   seen:new Set(), btcInflight:0, lastLog:new Map(), win:{n:0}, cool:{}, fails:{},
   lat:{sum:0,n:0}
 };
@@ -391,6 +390,45 @@ const host = u => { try { return new URL(u).host; } catch { return u; } };
 
 const buf = new Uint32Array(1);
 function ri(n){ const lim = Math.floor(4294967296/n)*n; let x; do{ crypto.getRandomValues(buf); x = buf[0]; } while (x >= lim); return x % n; }
+
+/* ─────────── bech32 / bech32m (local, no lib dependency) ─────────── */
+const BECH_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const BECH_GEN = [0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
+
+function convertBits(data, from, to, pad){
+  const maxV = (1 << to) - 1;
+  let value = 0, bits = 0;
+  const out = [];
+  for (const v of data){
+    if (v < 0 || v >> from) throw new Error('convertBits: value out of range');
+    value = (value << from) | v;
+    bits += from;
+    while (bits >= to){ bits -= to; out.push((value >> bits) & maxV); }
+  }
+  if (pad && bits > 0) out.push((value << (to - bits)) & maxV);
+  return out;
+}
+
+function bechPolymod(values){
+  let chk = 1;
+  for (const v of values){
+    const top = chk >> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i=0;i<5;i++) if ((top >> i) & 1) chk ^= BECH_GEN[i];
+  }
+  return chk;
+}
+
+function bechEncode(hrp, words, m){
+  const expand = [];
+  for (let i=0;i<hrp.length;i++) expand.push(hrp.charCodeAt(i) >> 5);
+  expand.push(0);
+  for (let i=0;i<hrp.length;i++) expand.push(hrp.charCodeAt(i) & 31);
+  const mod = bechPolymod(expand.concat(words, [0,0,0,0,0,0])) ^ (m ? 0x2bc830a3 : 1);
+  const chk = [];
+  for (let i=0;i<6;i++) chk.push((mod >> (5 * (5 - i))) & 31);
+  return hrp + '1' + words.concat(chk).map(w => BECH_CHARSET[w]).join('');
+}
 
 function log(msg, code, cls){
   const box = $('log'), d = document.createElement('div');
@@ -439,11 +477,12 @@ async function loadLibs(){
   const tries = [
     ['1', async () => { out.bip32 = (await import('https://esm.sh/@scure/bip32@1.4.0')).HDKey; out.secp = (await import('https://esm.sh/@noble/curves@1.4.0/secp256k1')).secp256k1; }],
     ['2', async () => { out.keccak = (await import('https://esm.sh/@noble/hashes@1.4.0/sha3')).keccak_256; out.sha256 = (await import('https://esm.sh/@noble/hashes@1.4.0/sha256')).sha256; out.r160 = (await import('https://esm.sh/@noble/hashes@1.4.0/ripemd160')).ripemd160; }],
-    ['3', async () => { const b = await import('https://esm.sh/@scure/base@1.1.7'); out.b58c = b.base58check; out.bech = b.bech32; out.bech32m = b.bech32m; out.cvt = b.convertBits; }]
+    ['3', async () => { out.b58c = (await import('https://esm.sh/@scure/base@1.1.7')).base58check; }]
   ];
   for (const [k, fn] of tries){
     try { await fn(); } catch(e){ err('ERR-LIB-' + k, e.message.slice(0,60)); throw e; }
   }
+  if (typeof out.b58c !== 'function'){ err('ERR-LIB-3', 'base58check export missing'); throw new Error('base58check missing'); }
   return out;
 }
 
@@ -545,8 +584,8 @@ function addrBTC(seed, type, idx){
   if (!k || !k.publicKey) throw new Error('empty key');
   const h160 = S.libs.r160(S.libs.sha256(k.publicKey));
   if (type === 'legacy') return S.libs.b58c(S.libs.sha256, cat(Uint8Array.of(0), h160));
-  if (type === 'segwit') return S.libs.bech.encode('bc', [0, ...S.libs.cvt(h160, 8, 5, true)]);
-  return S.libs.bech32m.encode('bc', [1, ...S.libs.cvt(k.publicKey.slice(1), 8, 5, true)]);
+  if (type === 'segwit') return bechEncode('bc', [0, ...convertBits(h160, 8, 5, true)], false);
+  return bechEncode('bc', [1, ...convertBits(k.publicKey.slice(1), 8, 5, true)], true);
 }
 
 /* ─────────── EVM: batched JSON-RPC ─────────── */
@@ -654,8 +693,7 @@ async function produce(){
 
 async function dispatchETH(){
   if (!S.running || !evmOn()) return;
-  while (S.running && ETH_Q.length && S.btcInflight >= 0){
-    if (ETH_Q.length === 0) return;
+  while (S.running && ETH_Q.length){
     const take = ETH_Q.splice(0, BATCH);
     ethDispatch(take).catch(()=>{});
     if (ETH_Q.length < BATCH) return;
@@ -806,6 +844,10 @@ async function selfTest(){
     if (ae.toLowerCase() !== '0x9858effd232b4033e47d90003d41ec34ecaeda94'){ bad++; err('ERR-SELFTEST-ETH', ae); }
     if (a44 !== '1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA'){ bad++; err('ERR-SELFTEST-BTC44', a44); }
     if (a84 !== 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'){ bad++; err('ERR-SELFTEST-BTC84', a84); }
+    try {
+      const a86 = addrBTC(seed, 'taproot', 0);
+      if (a86 !== 'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr'){ bad++; err('ERR-SELFTEST-BTC86', a86); }
+    } catch(e){ bad++; err('ERR-SELFTEST-BTC86', e.message.slice(0,40)); }
 
     let ok = 0;
     for (let i=0;i<2000;i++) if (checksumOK(drawPhrase())) ok++;
@@ -814,7 +856,7 @@ async function selfTest(){
 
     log('wordlist sha256 ' + hex(S.libs.sha256(new TextEncoder().encode(BIP39.join('\n')))), 'WORDLIST', 'i');
 
-    if (!bad){ log('vectors OK — derivation verified against BIP-39/44/84/60', 'SELFTEST', 'g'); S.ready = true; }
+    if (!bad){ log('vectors OK — derivation verified against BIP-39/44/84/86/60', 'SELFTEST', 'g'); S.ready = true; }
     else { S.ready = false; log(`${bad} check(s) failed`, 'SELFTEST', 'e'); }
   } catch(e){
     S.ready = false;
