@@ -1,4 +1,5 @@
-<!DOCTYPE html>
+
+ <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -610,10 +611,12 @@ const BTC_ROUTE = {
   taproot: i => `m/86'/0'/0'/0/${i}`
 };
 
-/* BIP-86: output key = P + int(hashTapTweak(x(P)))·G, x-only, bech32m */
+/* BIP-86: output key = P + int(hashTapTweak(x(P)))·G, x-only, bech32m.
+   fromHex needs 33/65 bytes, so the x-only coordinate is lifted with an
+   even-y 0x02 prefix — which is exactly what an x-only key denotes. */
 function taprootAddr(pubCompressed){
   const xonly = pubCompressed.slice(1);
-  const P = S.libs.secp.ProjectivePoint.fromHex(xonly);
+  const P = S.libs.secp.ProjectivePoint.fromHex(cat(Uint8Array.of(2), xonly));
   const t = BigInt('0x' + hex(taggedHash('TapTweak', xonly)));
   const Q = P.add(S.libs.secp.ProjectivePoint.BASE.multiply(t));
   const out = Q.toRawBytes(true).slice(1);
